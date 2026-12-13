@@ -126,7 +126,7 @@ fn sexp_infer_dtype(inputs: &[Series]) -> PolarsResult<Series> {
     let shape = parse_each_or_null(ca)
         .flatten()
         .map(|sexp| infer::of_value(Value::Node(&sexp)))
-        .fold(infer::Shape::Unknown, infer::merge);
+        .fold(infer::Shape::Unknown, infer::merge_rows);
     let spec =
         serde_json::to_string(&shape.spec()).map_err(|e| polars_err!(ComputeError: "{}", e))?;
     Ok(StringChunked::from_slice(ca.name().clone(), &[spec]).into_series())

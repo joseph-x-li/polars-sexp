@@ -7,7 +7,7 @@ use crate::sexp::Sexp;
 use crate::temporal::{self, Unit};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
+#[serde(tag = "kind")]
 pub enum DtypeSpec {
     String,
     Boolean,
@@ -34,7 +34,7 @@ pub enum DtypeSpec {
         fields: Vec<FieldSpec>,
     },
     Tagged {
-        variants: Vec<FieldSpec>,
+        variants: TaggedVariants,
     },
     Date {
         format: Option<String>,
@@ -58,7 +58,41 @@ pub struct FieldSpec {
     pub dtype: DtypeSpec,
 }
 
-const TAG_FIELD: &str = "tag";
+pub const TAG_FIELD: &str = "tag";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "Vec<FieldSpec>", into = "Vec<FieldSpec>")]
+pub struct TaggedVariants(Vec<FieldSpec>);
+
+impl TryFrom<Vec<FieldSpec>> for TaggedVariants {
+    type Error = String;
+
+    fn try_from(variants: Vec<FieldSpec>) -> Result<Self, String> {
+        if variants.is_empty() {
+            return Err("decode_tagged() needs at least one variant".into());
+        }
+        if variants.iter().any(|v| v.name == TAG_FIELD) {
+            return Err(format!(
+                "a variant cannot be named {TAG_FIELD:?}; that field holds the variant name"
+            ));
+        }
+        Ok(TaggedVariants(variants))
+    }
+}
+
+impl From<TaggedVariants> for Vec<FieldSpec> {
+    fn from(variants: TaggedVariants) -> Self {
+        variants.0
+    }
+}
+
+impl std::ops::Deref for TaggedVariants {
+    type Target = [FieldSpec];
+
+    fn deref(&self) -> &[FieldSpec] {
+        &self.0
+    }
+}
 
 fn struct_dtype(fields: &[FieldSpec]) -> PolarsResult<DataType> {
     Ok(DataType::Struct(
@@ -92,7 +126,7 @@ impl DtypeSpec {
             DtypeSpec::Struct { fields } => struct_dtype(fields)?,
             DtypeSpec::Tagged { variants } => {
                 let mut fields = vec![Field::new(TAG_FIELD.into(), DataType::String)];
-                for v in variants {
+                for v in variants.iter() {
                     fields.push(Field::new(v.name.as_str().into(), v.dtype.dtype()?));
                 }
                 DataType::Struct(fields)

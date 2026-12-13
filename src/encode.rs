@@ -7,7 +7,12 @@ use crate::temporal::{self, Unit};
 
 const NIL: &str = "()";
 
-enum Writer {
+struct Writer {
+    validity: BooleanChunked,
+    values: Values,
+}
+
+enum Values {
     Null,
     Text(StringChunked),
     Boolean(BooleanChunked),
@@ -29,12 +34,10 @@ enum Writer {
     },
     Time(Int64Chunked),
     List {
-        validity: BooleanChunked,
         offsets: OffsetsBuffer<i64>,
         elements: Box<Writer>,
     },
     Struct {
-        validity: BooleanChunked,
         fields: Vec<StructField>,
         all_null_entry: String,
     },
@@ -48,87 +51,17 @@ struct StructField {
 impl Writer {
     fn new(s: &Series) -> PolarsResult<Writer> {
         let s = s.rechunk();
-        Ok(match s.dtype() {
-            DataType::Null => Writer::Null,
-            DataType::String => Writer::Text(s.str()?.clone()),
-            DataType::Boolean => Writer::Boolean(s.bool()?.clone()),
-            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
-                Writer::Signed(s.cast(&DataType::Int64)?.i64()?.clone())
-            }
-            DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
-                Writer::Unsigned(s.cast(&DataType::UInt64)?.u64()?.clone())
-            }
-            DataType::Int128 => Writer::Signed128(s.i128()?.clone()),
-            DataType::UInt128 => Writer::Unsigned128(s.u128()?.clone()),
-            DataType::Float32 => Writer::Float32(s.f32()?.clone()),
-            DataType::Float64 => Writer::Float64(s.f64()?.clone()),
-            DataType::Date => Writer::Date(s.date()?.physical().clone()),
-            DataType::Datetime(unit, tz) => Writer::Datetime {
-                counts: s.datetime()?.physical().clone(),
-                unit: Unit::from_polars(*unit),
-                zone: tz.as_ref().map(|tz| tz.to_chrono()).transpose()?,
-            },
-            DataType::Duration(unit) => Writer::Duration {
-                counts: s.duration()?.physical().clone(),
-                unit: Unit::from_polars(*unit),
-            },
-            DataType::Time => Writer::Time(s.time()?.physical().clone()),
-            DataType::Decimal(_, _) | DataType::Categorical(_, _) | DataType::Enum(_, _) => {
-                Writer::Text(s.cast(&DataType::String)?.str()?.clone())
-            }
-            DataType::Array(inner, _) => Writer::new(&s.cast(&DataType::List(inner.clone()))?)?,
-            DataType::List(_) => {
-                let ca = s.list()?;
-                let arr: &ListArray<i64> = ca.downcast_as_array();
-                Writer::List {
-                    validity: s.is_not_null(),
-                    offsets: arr.offsets().clone(),
-                    elements: Box::new(Writer::new(&ca.get_inner())?),
-                }
-            }
-            DataType::Struct(_) => {
-                let field_series = s.struct_()?.fields_as_series();
-                let fields = field_series
-                    .iter()
-                    .map(|field| {
-                        let mut opening = String::from("(");
-                        push_atom(&mut opening, field.name());
-                        opening.push(' ');
-                        Ok(StructField {
-                            opening,
-                            writer: Writer::new(field)?,
-                        })
-                    })
-                    .collect::<PolarsResult<_>>()?;
-                Writer::Struct {
-                    validity: s.is_not_null(),
-                    all_null_entry: all_null_entry(&field_series),
-                    fields,
-                }
-            }
-            dtype => polars_bail!(InvalidOperation: "sexp.encode does not support {}", dtype),
+        if let DataType::Array(inner, _) = s.dtype() {
+            return Writer::new(&s.cast(&DataType::List(inner.clone()))?);
+        }
+        Ok(Writer {
+            validity: s.is_not_null(),
+            values: Values::new(&s)?,
         })
     }
 
     fn is_null(&self, row: usize) -> bool {
-        match self {
-            Writer::Null => true,
-            Writer::Text(ca) => ca.get(row).is_none(),
-            Writer::Boolean(ca) => ca.get(row).is_none(),
-            Writer::Signed(ca) => ca.get(row).is_none(),
-            Writer::Unsigned(ca) => ca.get(row).is_none(),
-            Writer::Signed128(ca) => ca.get(row).is_none(),
-            Writer::Unsigned128(ca) => ca.get(row).is_none(),
-            Writer::Float32(ca) => ca.get(row).is_none(),
-            Writer::Float64(ca) => ca.get(row).is_none(),
-            Writer::Date(ca) => ca.get(row).is_none(),
-            Writer::Time(ca)
-            | Writer::Datetime { counts: ca, .. }
-            | Writer::Duration { counts: ca, .. } => ca.get(row).is_none(),
-            Writer::List { validity, .. } | Writer::Struct { validity, .. } => {
-                validity.get(row) != Some(true)
-            }
-        }
+        self.validity.get(row) != Some(true)
     }
 
     fn write_or_nil(&self, row: usize, out: &mut String) {
@@ -150,34 +83,36 @@ impl Writer {
     fn write(&self, row: usize, out: &mut String) {
         let mut integers = itoa::Buffer::new();
         let mut floats = ryu::Buffer::new();
-        match self {
-            Writer::Null => out.push_str(NIL),
-            Writer::Text(ca) => push_atom(out, ca.get(row).unwrap_or_default()),
-            Writer::Boolean(ca) => out.push_str(if ca.get(row) == Some(true) {
+        match &self.values {
+            Values::Null => out.push_str(NIL),
+            Values::Text(ca) => push_atom(out, ca.get(row).unwrap_or_default()),
+            Values::Boolean(ca) => out.push_str(if ca.get(row) == Some(true) {
                 "true"
             } else {
                 "false"
             }),
-            Writer::Signed(ca) => out.push_str(integers.format(ca.get(row).unwrap_or_default())),
-            Writer::Unsigned(ca) => out.push_str(integers.format(ca.get(row).unwrap_or_default())),
-            Writer::Signed128(ca) => out.push_str(integers.format(ca.get(row).unwrap_or_default())),
-            Writer::Unsigned128(ca) => {
+            Values::Signed(ca) => out.push_str(integers.format(ca.get(row).unwrap_or_default())),
+            Values::Unsigned(ca) => out.push_str(integers.format(ca.get(row).unwrap_or_default())),
+            Values::Signed128(ca) => out.push_str(integers.format(ca.get(row).unwrap_or_default())),
+            Values::Unsigned128(ca) => {
                 out.push_str(integers.format(ca.get(row).unwrap_or_default()))
             }
-            Writer::Float32(ca) => out.push_str(floats.format(ca.get(row).unwrap_or_default())),
-            Writer::Float64(ca) => out.push_str(floats.format(ca.get(row).unwrap_or_default())),
-            Writer::Date(ca) => Self::write_or_nil_on_overflow(out, |out| {
+            Values::Float32(ca) => out.push_str(floats.format(ca.get(row).unwrap_or_default())),
+            Values::Float64(ca) => out.push_str(floats.format(ca.get(row).unwrap_or_default())),
+            Values::Date(ca) => Writer::write_or_nil_on_overflow(out, |out| {
                 temporal::push_date(out, ca.get(row).unwrap_or_default())
             }),
-            Writer::Datetime { counts, unit, zone } => Self::write_or_nil_on_overflow(out, |out| {
-                let count = counts.get(row).unwrap_or_default();
-                temporal::push_timestamp(out, count, *unit, zone.as_ref())
-            }),
-            Writer::Duration { counts, unit } => {
+            Values::Datetime { counts, unit, zone } => {
+                Writer::write_or_nil_on_overflow(out, |out| {
+                    let count = counts.get(row).unwrap_or_default();
+                    temporal::push_timestamp(out, count, *unit, zone.as_ref())
+                })
+            }
+            Values::Duration { counts, unit } => {
                 temporal::push_duration(out, counts.get(row).unwrap_or_default(), *unit)
             }
-            Writer::Time(ca) => temporal::push_time(out, ca.get(row).unwrap_or_default()),
-            Writer::List {
+            Values::Time(ca) => temporal::push_time(out, ca.get(row).unwrap_or_default()),
+            Values::List {
                 offsets, elements, ..
             } => {
                 let (start, end) = offsets.start_end(row);
@@ -190,7 +125,7 @@ impl Writer {
                 }
                 out.push(')');
             }
-            Writer::Struct {
+            Values::Struct {
                 fields,
                 all_null_entry,
                 ..
@@ -211,6 +146,68 @@ impl Writer {
                 out.push(')');
             }
         }
+    }
+}
+
+impl Values {
+    fn new(s: &Series) -> PolarsResult<Values> {
+        Ok(match s.dtype() {
+            DataType::Null => Values::Null,
+            DataType::String => Values::Text(s.str()?.clone()),
+            DataType::Boolean => Values::Boolean(s.bool()?.clone()),
+            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
+                Values::Signed(s.cast(&DataType::Int64)?.i64()?.clone())
+            }
+            DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
+                Values::Unsigned(s.cast(&DataType::UInt64)?.u64()?.clone())
+            }
+            DataType::Int128 => Values::Signed128(s.i128()?.clone()),
+            DataType::UInt128 => Values::Unsigned128(s.u128()?.clone()),
+            DataType::Float32 => Values::Float32(s.f32()?.clone()),
+            DataType::Float64 => Values::Float64(s.f64()?.clone()),
+            DataType::Date => Values::Date(s.date()?.physical().clone()),
+            DataType::Datetime(unit, tz) => Values::Datetime {
+                counts: s.datetime()?.physical().clone(),
+                unit: Unit::from_polars(*unit),
+                zone: tz.as_ref().map(|tz| tz.to_chrono()).transpose()?,
+            },
+            DataType::Duration(unit) => Values::Duration {
+                counts: s.duration()?.physical().clone(),
+                unit: Unit::from_polars(*unit),
+            },
+            DataType::Time => Values::Time(s.time()?.physical().clone()),
+            DataType::Decimal(_, _) | DataType::Categorical(_, _) | DataType::Enum(_, _) => {
+                Values::Text(s.cast(&DataType::String)?.str()?.clone())
+            }
+            DataType::List(_) => {
+                let ca = s.list()?;
+                let arr: &ListArray<i64> = ca.downcast_as_array();
+                Values::List {
+                    offsets: arr.offsets().clone(),
+                    elements: Box::new(Writer::new(&ca.get_inner())?),
+                }
+            }
+            DataType::Struct(_) => {
+                let field_series = s.struct_()?.fields_as_series();
+                let fields = field_series
+                    .iter()
+                    .map(|field| {
+                        let mut opening = String::from("(");
+                        push_atom(&mut opening, field.name());
+                        opening.push(' ');
+                        Ok(StructField {
+                            opening,
+                            writer: Writer::new(field)?,
+                        })
+                    })
+                    .collect::<PolarsResult<_>>()?;
+                Values::Struct {
+                    all_null_entry: all_null_entry(&field_series),
+                    fields,
+                }
+            }
+            dtype => polars_bail!(InvalidOperation: "sexp.encode does not support {}", dtype),
+        })
     }
 }
 

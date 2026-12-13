@@ -2,9 +2,15 @@ use chrono::{DateTime, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, TimeZon
 use polars::prelude::TimeUnit;
 use serde::{Deserialize, Serialize};
 
+const NANOS_PER_SECOND: i64 = 1_000_000_000;
+const SECONDS_PER_MINUTE: i64 = 60;
+const SECONDS_PER_HOUR: i64 = 60 * SECONDS_PER_MINUTE;
+const SECONDS_PER_DAY: i64 = 24 * SECONDS_PER_HOUR;
+const SECONDS_PER_WEEK: i64 = 7 * SECONDS_PER_DAY;
+
 const NS_PER_US: i128 = 1_000;
-const NS_PER_MS: i128 = 1_000_000;
-const NS_PER_S: i128 = 1_000_000_000;
+const NS_PER_MS: i128 = 1_000 * NS_PER_US;
+const NS_PER_S: i128 = NANOS_PER_SECOND as i128;
 
 const ISO_DATE: &str = "%Y-%m-%d";
 
@@ -90,6 +96,7 @@ pub fn parse_nanos_since_midnight(s: &str, format: Option<&str>) -> Option<i64> 
     since_midnight.num_nanoseconds()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DatetimeKind {
     WallClock,
     Instant,
@@ -102,8 +109,6 @@ pub fn classify_datetime(s: &str) -> Option<DatetimeKind> {
     })
 }
 
-const SECONDS_PER_DAY: i64 = 86_400;
-const NANOS_PER_SECOND: i64 = 1_000_000_000;
 const FOUR_DIGIT_YEARS: std::ops::RangeInclusive<i64> = 0..=9999;
 
 fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
@@ -152,11 +157,11 @@ fn push_date_of(out: &mut String, days_since_epoch: i64) -> Option<()> {
 fn push_time_of_day(out: &mut String, nanos_since_midnight: i64) {
     let seconds = nanos_since_midnight / NANOS_PER_SECOND;
     let nanos = (nanos_since_midnight % NANOS_PER_SECOND) as u64;
-    push_padded(out, (seconds / 3600) as u64, 2);
+    push_padded(out, (seconds / SECONDS_PER_HOUR) as u64, 2);
     out.push(':');
-    push_padded(out, (seconds / 60 % 60) as u64, 2);
+    push_padded(out, (seconds / SECONDS_PER_MINUTE % 60) as u64, 2);
     out.push(':');
-    push_padded(out, (seconds % 60) as u64, 2);
+    push_padded(out, (seconds % SECONDS_PER_MINUTE) as u64, 2);
     match nanos {
         0 => {}
         n if n % 1_000_000 == 0 => {
@@ -311,10 +316,10 @@ pub fn parse_duration(s: &str, unit: Unit) -> Option<i64> {
             .unwrap_or(tail.len());
         let (unit_str, tail) = tail.split_at(unit_len);
         let unit_ns: i128 = match unit_str {
-            "w" => 7 * 86_400 * NS_PER_S,
-            "d" => 86_400 * NS_PER_S,
-            "h" => 3_600 * NS_PER_S,
-            "m" => 60 * NS_PER_S,
+            "w" => i128::from(SECONDS_PER_WEEK) * NS_PER_S,
+            "d" => i128::from(SECONDS_PER_DAY) * NS_PER_S,
+            "h" => i128::from(SECONDS_PER_HOUR) * NS_PER_S,
+            "m" => i128::from(SECONDS_PER_MINUTE) * NS_PER_S,
             "s" => NS_PER_S,
             "ms" => NS_PER_MS,
             "us" => NS_PER_US,
