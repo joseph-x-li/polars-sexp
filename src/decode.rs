@@ -139,8 +139,25 @@ impl DtypeSpec {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(from = "bool")]
+pub enum OnMismatch {
+    Null,
+    Raise,
+}
+
+impl From<bool> for OnMismatch {
+    fn from(strict: bool) -> Self {
+        if strict {
+            OnMismatch::Raise
+        } else {
+            OnMismatch::Null
+        }
+    }
+}
+
 pub struct Decoder {
-    pub strict: bool,
+    pub on_mismatch: OnMismatch,
 }
 
 fn mismatch(value: Value, dtype: &DataType) -> PolarsError {
@@ -229,7 +246,9 @@ impl Decoder {
                 None => Ok(None),
                 Some(v) => match convert(*v) {
                     Some(t) => Ok(Some(t)),
-                    None if self.strict && !v.is_nil() => Err(mismatch(*v, dtype)),
+                    None if self.on_mismatch == OnMismatch::Raise && !v.is_nil() => {
+                        Err(mismatch(*v, dtype))
+                    }
                     None => Ok(None),
                 },
             })
@@ -246,12 +265,10 @@ impl Decoder {
     }
 
     fn cast(&self, physical: Series, dtype: &DataType) -> PolarsResult<Series> {
-        if physical.dtype() == dtype {
-            Ok(physical)
-        } else if self.strict {
-            physical.strict_cast(dtype)
-        } else {
-            physical.cast(dtype)
+        match self.on_mismatch {
+            _ if physical.dtype() == dtype => Ok(physical),
+            OnMismatch::Raise => physical.strict_cast(dtype),
+            OnMismatch::Null => physical.cast(dtype),
         }
     }
 

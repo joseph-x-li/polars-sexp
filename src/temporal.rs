@@ -12,6 +12,10 @@ const SECONDS_PER_WEEK: i64 = 7 * SECONDS_PER_DAY;
 const NS_PER_US: i128 = 1_000;
 const NS_PER_MS: i128 = 1_000 * NS_PER_US;
 const NS_PER_S: i128 = NANOS_PER_SECOND as i128;
+const NS_PER_MINUTE: i128 = SECONDS_PER_MINUTE as i128 * NS_PER_S;
+const NS_PER_HOUR: i128 = SECONDS_PER_HOUR as i128 * NS_PER_S;
+const NS_PER_DAY: i128 = SECONDS_PER_DAY as i128 * NS_PER_S;
+const NS_PER_WEEK: i128 = SECONDS_PER_WEEK as i128 * NS_PER_S;
 
 const ISO_DATE: &str = "%Y-%m-%d";
 
@@ -356,6 +360,7 @@ pub fn parse_timestamp(
     i64::try_from(ns.div_euclid(unit.ns())).ok()
 }
 
+#[deny(clippy::arithmetic_side_effects)]
 pub fn parse_duration(s: &str, unit: Unit) -> Option<i64> {
     if let Ok(count_in_unit) = s.parse::<i64>() {
         return Some(count_in_unit);
@@ -378,10 +383,10 @@ pub fn parse_duration(s: &str, unit: Unit) -> Option<i64> {
             .unwrap_or(tail.len());
         let (unit_str, tail) = tail.split_at(unit_len);
         let unit_ns: i128 = match unit_str {
-            "w" => i128::from(SECONDS_PER_WEEK) * NS_PER_S,
-            "d" => i128::from(SECONDS_PER_DAY) * NS_PER_S,
-            "h" => i128::from(SECONDS_PER_HOUR) * NS_PER_S,
-            "m" => i128::from(SECONDS_PER_MINUTE) * NS_PER_S,
+            "w" => NS_PER_WEEK,
+            "d" => NS_PER_DAY,
+            "h" => NS_PER_HOUR,
+            "m" => NS_PER_MINUTE,
             "s" => NS_PER_S,
             "ms" => NS_PER_MS,
             "us" => NS_PER_US,
@@ -391,10 +396,16 @@ pub fn parse_duration(s: &str, unit: Unit) -> Option<i64> {
         total_ns = total_ns.checked_add(exact_decimal_product(num, unit_ns)?)?;
         rest = tail;
     }
-    let value = total_ns / unit.ns();
-    i64::try_from(if negative { -value } else { value }).ok()
+    let value = total_ns.checked_div(unit.ns())?;
+    i64::try_from(if negative {
+        value.checked_neg()?
+    } else {
+        value
+    })
+    .ok()
 }
 
+#[deny(clippy::arithmetic_side_effects)]
 fn exact_decimal_product(decimal: &str, factor: i128) -> Option<i128> {
     let (int, frac) = decimal.split_once('.').unwrap_or((decimal, ""));
     if int.is_empty() && frac.is_empty() {
@@ -405,7 +416,7 @@ fn exact_decimal_product(decimal: &str, factor: i128) -> Option<i128> {
     let mut place = factor;
     for digit in frac.chars() {
         place /= 10;
-        product = product.checked_add(i128::from(digit.to_digit(10)?) * place)?;
+        product = product.checked_add(i128::from(digit.to_digit(10)?).checked_mul(place)?)?;
     }
     Some(product)
 }
