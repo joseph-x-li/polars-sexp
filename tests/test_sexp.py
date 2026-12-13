@@ -2,7 +2,7 @@ from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 
 import polars as pl
-import polars_sexp  # noqa: F401  (registers the .sexp namespace)
+import polars_sexp
 import pytest
 
 
@@ -117,7 +117,7 @@ def test_encode_then_decode_round_trips_every_dtype_with_nulls_at_every_level():
         clocks=pl.Series([[time(1, 2, 3, 4)], None, []], dtype=pl.List(pl.Time)),
         costs=pl.Series([[Decimal("1.25"), None], [], None], dtype=pl.List(pl.Decimal(5, 2))),
     )
-    encoded = df.select(s=pl.struct(pl.all()).sexp.encode())
+    encoded = df.select(s=polars_sexp.encode(pl.struct(pl.all())))
     decoded = encoded.select(pl.col("s").sexp.decode(pl.Struct(df.schema))).unnest("s")
     assert decoded.equals(df)
 
@@ -191,7 +191,7 @@ def test_decode_spans_row_batches_and_strict_reports_a_late_row():
         bad.sexp.decode(pl.Int64, strict=True)
 
 
-def test_series_encode_handles_zero_width_arrays_at_any_depth():
+def test_zero_width_arrays_at_any_depth_reach_the_plugin_as_lists_since_ffi_drops_their_rows():
     empty = pl.Array(pl.Int8, 0)
     df = pl.DataFrame(
         {
