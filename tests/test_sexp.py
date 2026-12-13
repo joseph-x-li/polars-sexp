@@ -204,3 +204,14 @@ def test_zero_width_arrays_at_any_depth_reach_the_plugin_as_lists_since_ffi_drop
     assert df["s"].sexp.encode().to_list() == ["((e ()) (n 1))", None]
     assert df["l"].sexp.encode().to_list() == ["(() ())", None]
     assert df["a"].sexp.encode().sexp.decode(empty).to_list() == [[], None]
+
+
+def test_bad_decode_arguments_fail_when_the_expression_is_built():
+    with pytest.raises(TypeError, match="Object"):
+        pl.col("s").sexp.decode(pl.Object)
+    with pytest.raises(ValueError, match="chrono format"):
+        pl.col("s").sexp.decode(pl.Date, format="%Q")
+    with pytest.raises(ValueError, match="at least one variant"):
+        pl.col("s").sexp.decode_tagged({})
+    with pytest.raises(ValueError, match="tag"):
+        pl.col("s").sexp.decode_tagged({"tag": pl.Int8})

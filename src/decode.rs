@@ -1,10 +1,12 @@
+use std::num::NonZeroUsize;
+
 use polars::chunked_array::builder::get_list_builder;
 use polars::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::record::Value;
 use crate::sexp::Sexp;
-use crate::temporal::{self, Unit};
+use crate::temporal::{self, Format, Unit, Zone};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind")]
@@ -28,7 +30,7 @@ pub enum DtypeSpec {
     },
     Array {
         inner: Box<DtypeSpec>,
-        width: usize,
+        width: NonZeroUsize,
     },
     Struct {
         fields: Vec<FieldSpec>,
@@ -37,18 +39,18 @@ pub enum DtypeSpec {
         variants: TaggedVariants,
     },
     Date {
-        format: Option<String>,
+        format: Option<Format>,
     },
     Datetime {
         unit: Unit,
-        time_zone: Option<String>,
-        format: Option<String>,
+        time_zone: Option<Zone>,
+        format: Option<Format>,
     },
     Duration {
         unit: Unit,
     },
     Time {
-        format: Option<String>,
+        format: Option<Format>,
     },
 }
 
@@ -94,18 +96,15 @@ impl std::ops::Deref for TaggedVariants {
     }
 }
 
-fn struct_dtype(fields: &[FieldSpec]) -> PolarsResult<DataType> {
-    Ok(DataType::Struct(
-        fields
-            .iter()
-            .map(|f| Ok(Field::new(f.name.as_str().into(), f.dtype.dtype()?)))
-            .collect::<PolarsResult<_>>()?,
-    ))
+fn struct_fields(fields: &[FieldSpec]) -> impl Iterator<Item = Field> + '_ {
+    fields
+        .iter()
+        .map(|f| Field::new(f.name.as_str().into(), f.dtype.dtype()))
 }
 
 impl DtypeSpec {
-    pub fn dtype(&self) -> PolarsResult<DataType> {
-        Ok(match self {
+    pub fn dtype(&self) -> DataType {
+        match self {
             DtypeSpec::String => DataType::String,
             DtypeSpec::Boolean => DataType::Boolean,
             DtypeSpec::Int8 => DataType::Int8,
@@ -120,24 +119,23 @@ impl DtypeSpec {
             DtypeSpec::UInt128 => DataType::UInt128,
             DtypeSpec::Float32 => DataType::Float32,
             DtypeSpec::Float64 => DataType::Float64,
-            DtypeSpec::List { inner } => DataType::List(Box::new(inner.dtype()?)),
-            DtypeSpec::Array { inner, width: 0 } => DataType::List(Box::new(inner.dtype()?)),
-            DtypeSpec::Array { inner, width } => DataType::Array(Box::new(inner.dtype()?), *width),
-            DtypeSpec::Struct { fields } => struct_dtype(fields)?,
-            DtypeSpec::Tagged { variants } => {
-                let mut fields = vec![Field::new(TAG_FIELD.into(), DataType::String)];
-                for v in variants.iter() {
-                    fields.push(Field::new(v.name.as_str().into(), v.dtype.dtype()?));
-                }
-                DataType::Struct(fields)
+            DtypeSpec::List { inner } => DataType::List(Box::new(inner.dtype())),
+            DtypeSpec::Array { inner, width } => {
+                DataType::Array(Box::new(inner.dtype()), width.get())
             }
+            DtypeSpec::Struct { fields } => DataType::Struct(struct_fields(fields).collect()),
+            DtypeSpec::Tagged { variants } => DataType::Struct(
+                std::iter::once(Field::new(TAG_FIELD.into(), DataType::String))
+                    .chain(struct_fields(variants))
+                    .collect(),
+            ),
             DtypeSpec::Date { .. } => DataType::Date,
             DtypeSpec::Datetime {
                 unit, time_zone, ..
-            } => DataType::Datetime(unit.polars(), TimeZone::opt_try_new(time_zone.clone())?),
+            } => DataType::Datetime(unit.polars(), time_zone.as_ref().map(|z| z.polars.clone())),
             DtypeSpec::Duration { unit } => DataType::Duration(unit.polars()),
             DtypeSpec::Time { .. } => DataType::Time,
-        })
+        }
     }
 }
 
@@ -263,7 +261,7 @@ impl Decoder {
         vals: &[Option<Value>],
         spec: &DtypeSpec,
     ) -> PolarsResult<Series> {
-        let dtype = spec.dtype()?;
+        let dtype = spec.dtype();
         let physical = match spec {
             DtypeSpec::String => vals
                 .iter()
@@ -304,26 +302,29 @@ impl Decoder {
             }
             DtypeSpec::List { inner } => self.decode_list(&name, vals, &dtype, inner, None)?,
             DtypeSpec::Array { inner, width } => {
-                self.decode_list(&name, vals, &dtype, inner, Some(*width))?
+                self.decode_list(&name, vals, &dtype, inner, Some(width.get()))?
             }
             DtypeSpec::Struct { fields } => self.decode_struct(&name, vals, &dtype, fields)?,
             DtypeSpec::Tagged { variants } => self.decode_tagged(&name, vals, &dtype, variants)?,
             DtypeSpec::Date { format } => {
                 Int32Chunked::from_iter(self.atoms(vals, &dtype, |a| {
-                    temporal::parse_days_since_epoch(a, format.as_deref())
+                    temporal::parse_days_since_epoch(a, format.as_ref().map(Format::as_str))
                 })?)
                 .into_series()
             }
-            DtypeSpec::Datetime { unit, format, .. } => {
-                let wall_clock_zone = match &dtype {
-                    DataType::Datetime(_, Some(tz)) => Some(tz.to_chrono()?),
-                    _ => None,
-                };
-                Int64Chunked::from_iter(self.atoms(vals, &dtype, |a| {
-                    temporal::parse_timestamp(a, format.as_deref(), *unit, wall_clock_zone.as_ref())
-                })?)
-                .into_series()
-            }
+            DtypeSpec::Datetime {
+                unit,
+                time_zone,
+                format,
+            } => Int64Chunked::from_iter(self.atoms(vals, &dtype, |a| {
+                temporal::parse_timestamp(
+                    a,
+                    format.as_ref().map(Format::as_str),
+                    *unit,
+                    time_zone.as_ref().map(|z| &z.chrono),
+                )
+            })?)
+            .into_series(),
             DtypeSpec::Duration { unit } => {
                 Int64Chunked::from_iter(
                     self.atoms(vals, &dtype, |a| temporal::parse_duration(a, *unit))?,
@@ -332,7 +333,7 @@ impl Decoder {
             }
             DtypeSpec::Time { format } => {
                 Int64Chunked::from_iter(self.atoms(vals, &dtype, |a| {
-                    temporal::parse_nanos_since_midnight(a, format.as_deref())
+                    temporal::parse_nanos_since_midnight(a, format.as_ref().map(Format::as_str))
                 })?)
                 .into_series()
             }
@@ -359,7 +360,7 @@ impl Decoder {
             .collect();
         let decoded_children = self.decode(PlSmallStr::EMPTY, &children, inner)?;
         let mut builder =
-            get_list_builder(&inner.dtype()?, children.len(), rows.len(), name.clone());
+            get_list_builder(&inner.dtype(), children.len(), rows.len(), name.clone());
         let mut offset = 0i64;
         for row in &rows {
             match row {
@@ -432,7 +433,7 @@ impl Decoder {
                 payloads.iter().map(|p| p.map(Value::FieldValues)).collect();
             return self.decode(name.into(), &vals, spec);
         };
-        let dtype = spec.dtype()?;
+        let dtype = spec.dtype();
         let mut columns = FieldColumns::new(fields, payloads.len());
         let payloads = self.present_or_mismatch(
             &payloads

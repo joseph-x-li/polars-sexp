@@ -1,5 +1,6 @@
+use chrono::format::{Item, StrftimeItems};
 use chrono::{DateTime, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
-use polars::prelude::TimeUnit;
+use polars::prelude::{TimeUnit, TimeZone as PolarsTimeZone};
 use serde::{Deserialize, Serialize};
 
 const NANOS_PER_SECOND: i64 = 1_000_000_000;
@@ -69,6 +70,67 @@ impl Unit {
             Unit::Us => "us",
             Unit::Ms => "ms",
         }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Zone {
+    pub polars: PolarsTimeZone,
+    pub chrono: chrono_tz::Tz,
+}
+
+impl TryFrom<String> for Zone {
+    type Error = String;
+
+    fn try_from(name: String) -> Result<Self, String> {
+        let polars = PolarsTimeZone::opt_try_new(Some(name.as_str()))
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("{name:?} is not a time zone"))?;
+        let chrono = polars.to_chrono().map_err(|e| e.to_string())?;
+        Ok(Zone { polars, chrono })
+    }
+}
+
+impl Zone {
+    pub fn utc() -> Self {
+        Zone {
+            polars: PolarsTimeZone::UTC,
+            chrono: chrono_tz::UTC,
+        }
+    }
+}
+
+impl From<Zone> for String {
+    fn from(zone: Zone) -> Self {
+        zone.polars.to_string()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Format(String);
+
+impl TryFrom<String> for Format {
+    type Error = String;
+
+    fn try_from(pattern: String) -> Result<Self, String> {
+        if StrftimeItems::new(&pattern).any(|item| item == Item::Error) {
+            return Err(format!("{pattern:?} is not a valid chrono format"));
+        }
+        Ok(Format(pattern))
+    }
+}
+
+impl From<Format> for String {
+    fn from(format: Format) -> Self {
+        format.0
+    }
+}
+
+impl Format {
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
@@ -351,6 +413,33 @@ fn exact_decimal_product(decimal: &str, factor: i128) -> Option<i128> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hand_written_dates_match_chrono_on_every_day_of_every_four_digit_year() {
+        let epoch = DateTime::UNIX_EPOCH.date_naive();
+        let days_to = |year| (NaiveDate::from_ymd_opt(year, 1, 1).unwrap() - epoch).num_days();
+        let mut out = String::new();
+        for days in days_to(0)..days_to(10_000) {
+            out.clear();
+            push_date_of(&mut out, days).unwrap();
+            let expected = epoch + chrono::TimeDelta::try_days(days).unwrap();
+            assert_eq!(out, expected.format(ISO_DATE).to_string());
+        }
+    }
+
+    #[test]
+    fn hand_written_times_match_chrono_on_every_second_of_the_day() {
+        let mut out = String::new();
+        for second in 0..SECONDS_PER_DAY {
+            for subsecond_nanos in [0, 5_000_000, 7_000, 1] {
+                out.clear();
+                push_time(&mut out, second * NANOS_PER_SECOND + subsecond_nanos);
+                let expected = NaiveTime::MIN
+                    + chrono::TimeDelta::nanoseconds(second * NANOS_PER_SECOND + subsecond_nanos);
+                assert_eq!(out, expected.format("%H:%M:%S%.f").to_string());
+            }
+        }
+    }
 
     fn new_york() -> chrono_tz::Tz {
         "America/New_York".parse().unwrap()

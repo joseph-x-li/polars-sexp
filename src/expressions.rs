@@ -61,7 +61,7 @@ struct DecodeKwargs {
 fn decode_output(input_fields: &[Field], kwargs: DecodeKwargs) -> PolarsResult<Field> {
     Ok(Field::new(
         input_fields[0].name().clone(),
-        kwargs.dtype.dtype()?,
+        kwargs.dtype.dtype(),
     ))
 }
 
@@ -73,24 +73,16 @@ fn sexp_decode(inputs: &[Series], kwargs: DecodeKwargs) -> PolarsResult<Series> 
     let decoder = Decoder {
         strict: kwargs.strict,
     };
-    let mut out: Option<Series> = None;
+    let mut out = Series::new_empty(ca.name().clone(), &kwargs.dtype.dtype());
     for start in (0..ca.len()).step_by(DECODE_BATCH_ROWS) {
         let batch = decode_batch(
             &ca.slice(start as i64, DECODE_BATCH_ROWS),
             &decoder,
             &kwargs,
         )?;
-        match out.as_mut() {
-            Some(out) => {
-                out.append_owned(batch)?;
-            }
-            None => out = Some(batch),
-        }
+        out.append_owned(batch)?;
     }
-    match out {
-        Some(out) => Ok(out.rechunk()),
-        None => decode_batch(ca, &decoder, &kwargs),
-    }
+    Ok(out.rechunk())
 }
 
 fn decode_batch(

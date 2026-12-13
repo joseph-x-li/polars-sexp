@@ -1,7 +1,7 @@
 use crate::decode::{DtypeSpec, FieldSpec};
 use crate::record::Value;
 use crate::sexp::Sexp;
-use crate::temporal::{self, DatetimeKind, Unit};
+use crate::temporal::{self, DatetimeKind, Unit, Zone};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum IntegerWidth {
@@ -164,7 +164,7 @@ impl Shape {
             Shape::Date => DtypeSpec::Date { format: None },
             Shape::Datetime(kind) => DtypeSpec::Datetime {
                 unit: Unit::Us,
-                time_zone: (kind == DatetimeKind::Instant).then(|| "UTC".to_string()),
+                time_zone: (kind == DatetimeKind::Instant).then(Zone::utc),
                 format: None,
             },
             Shape::List(inner) => DtypeSpec::List {
