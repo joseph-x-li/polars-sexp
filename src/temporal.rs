@@ -1,10 +1,21 @@
+use chrono::format::{Item, StrftimeItems};
 use chrono::{DateTime, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
-use polars::prelude::TimeUnit;
+use polars::prelude::{TimeUnit, TimeZone as PolarsTimeZone};
 use serde::{Deserialize, Serialize};
 
+const NANOS_PER_SECOND: i64 = 1_000_000_000;
+const SECONDS_PER_MINUTE: i64 = 60;
+const SECONDS_PER_HOUR: i64 = 60 * SECONDS_PER_MINUTE;
+const SECONDS_PER_DAY: i64 = 24 * SECONDS_PER_HOUR;
+const SECONDS_PER_WEEK: i64 = 7 * SECONDS_PER_DAY;
+
 const NS_PER_US: i128 = 1_000;
-const NS_PER_MS: i128 = 1_000_000;
-const NS_PER_S: i128 = 1_000_000_000;
+const NS_PER_MS: i128 = 1_000 * NS_PER_US;
+const NS_PER_S: i128 = NANOS_PER_SECOND as i128;
+const NS_PER_MINUTE: i128 = SECONDS_PER_MINUTE as i128 * NS_PER_S;
+const NS_PER_HOUR: i128 = SECONDS_PER_HOUR as i128 * NS_PER_S;
+const NS_PER_DAY: i128 = SECONDS_PER_DAY as i128 * NS_PER_S;
+const NS_PER_WEEK: i128 = SECONDS_PER_WEEK as i128 * NS_PER_S;
 
 const ISO_DATE: &str = "%Y-%m-%d";
 
@@ -66,6 +77,67 @@ impl Unit {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Zone {
+    pub polars: PolarsTimeZone,
+    pub chrono: chrono_tz::Tz,
+}
+
+impl TryFrom<String> for Zone {
+    type Error = String;
+
+    fn try_from(name: String) -> Result<Self, String> {
+        let polars = PolarsTimeZone::opt_try_new(Some(name.as_str()))
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("{name:?} is not a time zone"))?;
+        let chrono = polars.to_chrono().map_err(|e| e.to_string())?;
+        Ok(Zone { polars, chrono })
+    }
+}
+
+impl Zone {
+    pub fn utc() -> Self {
+        Zone {
+            polars: PolarsTimeZone::UTC,
+            chrono: chrono_tz::UTC,
+        }
+    }
+}
+
+impl From<Zone> for String {
+    fn from(zone: Zone) -> Self {
+        zone.polars.to_string()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Format(String);
+
+impl TryFrom<String> for Format {
+    type Error = String;
+
+    fn try_from(pattern: String) -> Result<Self, String> {
+        if StrftimeItems::new(&pattern).any(|item| item == Item::Error) {
+            return Err(format!("{pattern:?} is not a valid chrono format"));
+        }
+        Ok(Format(pattern))
+    }
+}
+
+impl From<Format> for String {
+    fn from(format: Format) -> Self {
+        format.0
+    }
+}
+
+impl Format {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 pub fn parse_days_since_epoch(s: &str, format: Option<&str>) -> Option<i32> {
     let date = match format {
         None => NaiveDate::parse_from_str(s, ISO_DATE).ok()?,
@@ -90,6 +162,7 @@ pub fn parse_nanos_since_midnight(s: &str, format: Option<&str>) -> Option<i64> 
     since_midnight.num_nanoseconds()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DatetimeKind {
     WallClock,
     Instant,
@@ -102,8 +175,6 @@ pub fn classify_datetime(s: &str) -> Option<DatetimeKind> {
     })
 }
 
-const SECONDS_PER_DAY: i64 = 86_400;
-const NANOS_PER_SECOND: i64 = 1_000_000_000;
 const FOUR_DIGIT_YEARS: std::ops::RangeInclusive<i64> = 0..=9999;
 
 fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
@@ -152,11 +223,11 @@ fn push_date_of(out: &mut String, days_since_epoch: i64) -> Option<()> {
 fn push_time_of_day(out: &mut String, nanos_since_midnight: i64) {
     let seconds = nanos_since_midnight / NANOS_PER_SECOND;
     let nanos = (nanos_since_midnight % NANOS_PER_SECOND) as u64;
-    push_padded(out, (seconds / 3600) as u64, 2);
+    push_padded(out, (seconds / SECONDS_PER_HOUR) as u64, 2);
     out.push(':');
-    push_padded(out, (seconds / 60 % 60) as u64, 2);
+    push_padded(out, (seconds / SECONDS_PER_MINUTE % 60) as u64, 2);
     out.push(':');
-    push_padded(out, (seconds % 60) as u64, 2);
+    push_padded(out, (seconds % SECONDS_PER_MINUTE) as u64, 2);
     match nanos {
         0 => {}
         n if n % 1_000_000 == 0 => {
@@ -289,6 +360,7 @@ pub fn parse_timestamp(
     i64::try_from(ns.div_euclid(unit.ns())).ok()
 }
 
+#[deny(clippy::arithmetic_side_effects)]
 pub fn parse_duration(s: &str, unit: Unit) -> Option<i64> {
     if let Ok(count_in_unit) = s.parse::<i64>() {
         return Some(count_in_unit);
@@ -311,10 +383,10 @@ pub fn parse_duration(s: &str, unit: Unit) -> Option<i64> {
             .unwrap_or(tail.len());
         let (unit_str, tail) = tail.split_at(unit_len);
         let unit_ns: i128 = match unit_str {
-            "w" => 7 * 86_400 * NS_PER_S,
-            "d" => 86_400 * NS_PER_S,
-            "h" => 3_600 * NS_PER_S,
-            "m" => 60 * NS_PER_S,
+            "w" => NS_PER_WEEK,
+            "d" => NS_PER_DAY,
+            "h" => NS_PER_HOUR,
+            "m" => NS_PER_MINUTE,
             "s" => NS_PER_S,
             "ms" => NS_PER_MS,
             "us" => NS_PER_US,
@@ -324,10 +396,16 @@ pub fn parse_duration(s: &str, unit: Unit) -> Option<i64> {
         total_ns = total_ns.checked_add(exact_decimal_product(num, unit_ns)?)?;
         rest = tail;
     }
-    let value = total_ns / unit.ns();
-    i64::try_from(if negative { -value } else { value }).ok()
+    let value = total_ns.checked_div(unit.ns())?;
+    i64::try_from(if negative {
+        value.checked_neg()?
+    } else {
+        value
+    })
+    .ok()
 }
 
+#[deny(clippy::arithmetic_side_effects)]
 fn exact_decimal_product(decimal: &str, factor: i128) -> Option<i128> {
     let (int, frac) = decimal.split_once('.').unwrap_or((decimal, ""));
     if int.is_empty() && frac.is_empty() {
@@ -338,7 +416,7 @@ fn exact_decimal_product(decimal: &str, factor: i128) -> Option<i128> {
     let mut place = factor;
     for digit in frac.chars() {
         place /= 10;
-        product = product.checked_add(i128::from(digit.to_digit(10)?) * place)?;
+        product = product.checked_add(i128::from(digit.to_digit(10)?).checked_mul(place)?)?;
     }
     Some(product)
 }
@@ -346,6 +424,33 @@ fn exact_decimal_product(decimal: &str, factor: i128) -> Option<i128> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hand_written_dates_match_chrono_on_every_day_of_every_four_digit_year() {
+        let epoch = DateTime::UNIX_EPOCH.date_naive();
+        let days_to = |year| (NaiveDate::from_ymd_opt(year, 1, 1).unwrap() - epoch).num_days();
+        let mut out = String::new();
+        for days in days_to(0)..days_to(10_000) {
+            out.clear();
+            push_date_of(&mut out, days).unwrap();
+            let expected = epoch + chrono::TimeDelta::try_days(days).unwrap();
+            assert_eq!(out, expected.format(ISO_DATE).to_string());
+        }
+    }
+
+    #[test]
+    fn hand_written_times_match_chrono_on_every_second_of_the_day() {
+        let mut out = String::new();
+        for second in 0..SECONDS_PER_DAY {
+            for subsecond_nanos in [0, 5_000_000, 7_000, 1] {
+                out.clear();
+                push_time(&mut out, second * NANOS_PER_SECOND + subsecond_nanos);
+                let expected = NaiveTime::MIN
+                    + chrono::TimeDelta::nanoseconds(second * NANOS_PER_SECOND + subsecond_nanos);
+                assert_eq!(out, expected.format("%H:%M:%S%.f").to_string());
+            }
+        }
+    }
 
     fn new_york() -> chrono_tz::Tz {
         "America/New_York".parse().unwrap()

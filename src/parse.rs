@@ -4,10 +4,33 @@ use crate::sexp::{is_delimiter, Sexp};
 
 const MAX_NESTING_DEPTH: usize = 1024;
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ParseErrorKind {
+    UnexpectedEndOfInput,
+    UnexpectedCloseParen,
+    NestedTooDeeply,
+    UnclosedParen,
+    UnterminatedString,
+    TrailingInput,
+}
+
+impl std::fmt::Display for ParseErrorKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            ParseErrorKind::UnexpectedEndOfInput => "unexpected end of input",
+            ParseErrorKind::UnexpectedCloseParen => "unexpected ')'",
+            ParseErrorKind::NestedTooDeeply => "lists nested too deeply",
+            ParseErrorKind::UnclosedParen => "unclosed '('",
+            ParseErrorKind::UnterminatedString => "unterminated string",
+            ParseErrorKind::TrailingInput => "trailing input after expression",
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParseError {
     pub pos: usize,
-    pub msg: &'static str,
+    pub kind: ParseErrorKind,
 }
 
 pub fn parse_exactly_one(input: &str) -> Result<Sexp<'_>, ParseError> {
@@ -19,7 +42,7 @@ pub fn parse_exactly_one(input: &str) -> Result<Sexp<'_>, ParseError> {
     let sexp = p.parse_sexp()?;
     p.skip_whitespace_and_comments();
     if p.pos != p.src.len() {
-        return Err(p.err("trailing input after expression"));
+        return Err(p.err(ParseErrorKind::TrailingInput));
     }
     Ok(sexp)
 }
@@ -31,8 +54,11 @@ struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
-    fn err(&self, msg: &'static str) -> ParseError {
-        ParseError { pos: self.pos, msg }
+    fn err(&self, kind: ParseErrorKind) -> ParseError {
+        ParseError {
+            pos: self.pos,
+            kind,
+        }
     }
 
     fn peek(&self) -> Option<u8> {
@@ -61,9 +87,9 @@ impl<'a> Parser<'a> {
     fn parse_sexp(&mut self) -> Result<Sexp<'a>, ParseError> {
         self.skip_whitespace_and_comments();
         match self.peek() {
-            None => Err(self.err("unexpected end of input")),
+            None => Err(self.err(ParseErrorKind::UnexpectedEndOfInput)),
             Some(b'(') => self.parse_list(),
-            Some(b')') => Err(self.err("unexpected ')'")),
+            Some(b')') => Err(self.err(ParseErrorKind::UnexpectedCloseParen)),
             Some(b'"') => self.parse_string(),
             Some(_) => Ok(self.parse_symbol()),
         }
@@ -71,7 +97,7 @@ impl<'a> Parser<'a> {
 
     fn parse_list(&mut self) -> Result<Sexp<'a>, ParseError> {
         if self.depth == MAX_NESTING_DEPTH {
-            return Err(self.err("lists nested too deeply"));
+            return Err(self.err(ParseErrorKind::NestedTooDeeply));
         }
         self.consume(b'(');
         self.depth += 1;
@@ -79,7 +105,7 @@ impl<'a> Parser<'a> {
         loop {
             self.skip_whitespace_and_comments();
             match self.peek() {
-                None => return Err(self.err("unclosed '('")),
+                None => return Err(self.err(ParseErrorKind::UnclosedParen)),
                 Some(b')') => {
                     self.consume(b')');
                     self.depth -= 1;
@@ -96,7 +122,7 @@ impl<'a> Parser<'a> {
         let rest = &self.src[start..];
         let Some(len) = rest.iter().position(|&c| c == b'"' || c == b'\\') else {
             self.pos = self.src.len();
-            return Err(self.err("unterminated string"));
+            return Err(self.err(ParseErrorKind::UnterminatedString));
         };
         self.pos += len;
         if rest[len] == b'"' {
@@ -106,7 +132,7 @@ impl<'a> Parser<'a> {
         let mut out = rest[..len].to_vec();
         loop {
             match self.peek() {
-                None => return Err(self.err("unterminated string")),
+                None => return Err(self.err(ParseErrorKind::UnterminatedString)),
                 Some(b'"') => {
                     self.consume(b'"');
                     let text = String::from_utf8(out)
@@ -115,7 +141,9 @@ impl<'a> Parser<'a> {
                 }
                 Some(b'\\') => {
                     self.consume(b'\\');
-                    let escaped = self.peek().ok_or_else(|| self.err("unterminated string"))?;
+                    let escaped = self
+                        .peek()
+                        .ok_or_else(|| self.err(ParseErrorKind::UnterminatedString))?;
                     out.push(match escaped {
                         b'n' => b'\n',
                         b't' => b'\t',
@@ -175,13 +203,21 @@ mod tests {
     fn nesting_beyond_the_depth_limit_is_an_error_not_a_stack_overflow() {
         let nested = |depth: usize| "(".repeat(depth) + &")".repeat(depth);
         assert!(parse_exactly_one(&nested(MAX_NESTING_DEPTH)).is_ok());
-        assert!(parse_exactly_one(&nested(MAX_NESTING_DEPTH + 1)).is_err());
-        assert!(parse_exactly_one(&nested(1_000_000)).is_err());
+        for depth in [MAX_NESTING_DEPTH + 1, 1_000_000] {
+            assert_eq!(
+                parse_exactly_one(&nested(depth)).unwrap_err().kind,
+                ParseErrorKind::NestedTooDeeply
+            );
+        }
     }
 
     #[test]
     fn trailing_input_after_one_expression_is_an_error() {
-        assert!(parse_exactly_one("(a) b").is_err());
-        assert!(parse_exactly_one("a)").is_err());
+        for input in ["(a) b", "a)"] {
+            assert_eq!(
+                parse_exactly_one(input).unwrap_err().kind,
+                ParseErrorKind::TrailingInput
+            );
+        }
     }
 }

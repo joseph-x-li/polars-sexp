@@ -6,6 +6,8 @@
 - `encode` of a struct whose fields are all null now decodes back to those nulls when the first field is a list. It used to come back as an empty list.
 - Inference reads a single atom as a one-item list only inside a record field. Rows like `a` and `(a b)` now infer `String` instead of `List(String)`, which strict decode rejected.
 - `s.sexp.encode()` and `decode` work with zero-width `pl.Array` columns, at any depth. Before, they crashed the plugin. The `pl.col(...).sexp.encode()` form still fails on them until the Polars Rust crate ships the upstream fix.
+- `decode` and `decode_tagged` reject a `format` with an unknown chrono specifier, like `"%Q"`, when the expression is built. Before, every value silently decoded to null.
+- An unsupported dtype passed to `decode` still raises `TypeError` when the expression is built, but the message now lists the dtypes the plugin supports.
 - `Cargo.toml` pins pyo3 to 0.29.2, so a `cargo update` can't bring back the macOS segfault.
 
 ## 0.1.1 (2026-10-23)

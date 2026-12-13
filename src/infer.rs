@@ -1,16 +1,22 @@
 use crate::decode::{DtypeSpec, FieldSpec};
 use crate::record::Value;
 use crate::sexp::Sexp;
-use crate::temporal::{self, DatetimeKind, Unit};
+use crate::temporal::{self, DatetimeKind, Unit, Zone};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IntegerWidth {
+    FitsI64,
+    NeedsI128,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Shape {
     Unknown,
     Boolean,
-    Integer { wide: bool },
+    Integer(IntegerWidth),
     Float,
     Date,
-    Datetime { has_offset: bool },
+    Datetime(DatetimeKind),
     Text,
     List(Box<Shape>),
     Record(Vec<(String, Shape)>),
@@ -21,10 +27,10 @@ fn of_atom(atom: &str) -> Shape {
         return Shape::Boolean;
     }
     if atom.parse::<i64>().is_ok() {
-        return Shape::Integer { wide: false };
+        return Shape::Integer(IntegerWidth::FitsI64);
     }
     if atom.parse::<i128>().is_ok() {
-        return Shape::Integer { wide: true };
+        return Shape::Integer(IntegerWidth::NeedsI128);
     }
     if matches!(atom, "NaN" | "inf" | "-inf") {
         return Shape::Float;
@@ -45,11 +51,7 @@ fn of_atom(atom: &str) -> Shape {
     if temporal::parse_days_since_epoch(atom, None).is_some() {
         return Shape::Date;
     }
-    match temporal::classify_datetime(atom) {
-        Some(DatetimeKind::Instant) => Shape::Datetime { has_offset: true },
-        Some(DatetimeKind::WallClock) => Shape::Datetime { has_offset: false },
-        None => Shape::Text,
-    }
+    temporal::classify_datetime(atom).map_or(Shape::Text, Shape::Datetime)
 }
 
 fn record_fields<'a>(items: &'a [Sexp<'a>]) -> Option<Vec<(&'a str, Value<'a>)>> {
@@ -92,7 +94,7 @@ fn of_value_within(value: Value, nesting_left: usize) -> Shape {
             items
                 .iter()
                 .map(|c| of_value_within(Value::Node(c), nesting_left))
-                .fold(Shape::Unknown, merge),
+                .fold(Shape::Unknown, merge_rows),
         )),
     }
 }
@@ -101,7 +103,11 @@ fn merge_records(mut left: Vec<(String, Shape)>, right: Vec<(String, Shape)>) ->
     for (key, shape) in right {
         match left.iter_mut().find(|(k, _)| *k == key) {
             Some((_, existing)) => {
-                *existing = merge_field(std::mem::replace(existing, Shape::Unknown), shape)
+                *existing = merge(
+                    std::mem::replace(existing, Shape::Unknown),
+                    shape,
+                    Position::RecordFieldValue,
+                )
             }
             None => left.push((key, shape)),
         }
@@ -109,53 +115,56 @@ fn merge_records(mut left: Vec<(String, Shape)>, right: Vec<(String, Shape)>) ->
     Shape::Record(left)
 }
 
-pub fn merge(left: Shape, right: Shape) -> Shape {
-    merge_in(left, right, false)
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Position {
+    RowOrListElement,
+    RecordFieldValue,
 }
 
-fn merge_field(left: Shape, right: Shape) -> Shape {
-    merge_in(left, right, true)
+pub fn merge_rows(left: Shape, right: Shape) -> Shape {
+    merge(left, right, Position::RowOrListElement)
 }
 
-fn merge_in(left: Shape, right: Shape, one_atom_is_a_list: bool) -> Shape {
+fn merge(left: Shape, right: Shape, position: Position) -> Shape {
     use Shape::*;
     match (left, right) {
         (Unknown, s) | (s, Unknown) => s,
         (l, r) if l == r => l,
-        (Integer { wide: l }, Integer { wide: r }) => Integer { wide: l || r },
+        (Integer(l), Integer(r)) => Integer(l.max(r)),
         (Integer { .. }, Float) | (Float, Integer { .. }) => Float,
-        (Date, Datetime { has_offset }) | (Datetime { has_offset }, Date) => {
-            Datetime { has_offset }
-        }
-        (Datetime { .. }, Datetime { .. }) => Datetime { has_offset: true },
-        (List(l), List(r)) => List(Box::new(merge(*l, *r))),
+        (Date, Datetime(kind)) | (Datetime(kind), Date) => Datetime(kind),
+        (Datetime(_), Datetime(_)) => Datetime(DatetimeKind::Instant),
+        (List(l), List(r)) => List(Box::new(merge_rows(*l, *r))),
         (Record(l), Record(r)) => merge_records(l, r),
         (Record(fields), List(empty)) | (List(empty), Record(fields)) if *empty == Unknown => {
             Record(fields)
         }
         (List(empty), scalar) | (scalar, List(empty)) if *empty == Unknown => scalar,
-        (List(l), scalar @ (Boolean | Integer { .. } | Float | Date | Datetime { .. } | Text))
-        | (scalar @ (Boolean | Integer { .. } | Float | Date | Datetime { .. } | Text), List(l))
-            if one_atom_is_a_list =>
+        (List(l), atom) | (atom, List(l))
+            if position == Position::RecordFieldValue && atom.is_atom() =>
         {
-            List(Box::new(merge(*l, scalar)))
+            List(Box::new(merge_rows(*l, atom)))
         }
         _ => Text,
     }
 }
 
 impl Shape {
+    fn is_atom(&self) -> bool {
+        !matches!(self, Shape::Unknown | Shape::List(_) | Shape::Record(_))
+    }
+
     pub fn spec(self) -> DtypeSpec {
         match self {
             Shape::Unknown | Shape::Text => DtypeSpec::String,
             Shape::Boolean => DtypeSpec::Boolean,
-            Shape::Integer { wide: false } => DtypeSpec::Int64,
-            Shape::Integer { wide: true } => DtypeSpec::Int128,
+            Shape::Integer(IntegerWidth::FitsI64) => DtypeSpec::Int64,
+            Shape::Integer(IntegerWidth::NeedsI128) => DtypeSpec::Int128,
             Shape::Float => DtypeSpec::Float64,
             Shape::Date => DtypeSpec::Date { format: None },
-            Shape::Datetime { has_offset } => DtypeSpec::Datetime {
+            Shape::Datetime(kind) => DtypeSpec::Datetime {
                 unit: Unit::Us,
-                time_zone: has_offset.then(|| "UTC".to_string()),
+                time_zone: (kind == DatetimeKind::Instant).then(Zone::utc),
                 format: None,
             },
             Shape::List(inner) => DtypeSpec::List {
@@ -189,7 +198,7 @@ mod tests {
     fn infer(rows: &[&str]) -> Shape {
         rows.iter()
             .map(|row| of_value(Value::Node(&parse_exactly_one(row).unwrap())))
-            .fold(Shape::Unknown, merge)
+            .fold(Shape::Unknown, merge_rows)
     }
 
     #[test]

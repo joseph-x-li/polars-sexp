@@ -1,8 +1,10 @@
+import re
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+from pathlib import Path
 
 import polars as pl
-import polars_sexp  # noqa: F401  (registers the .sexp namespace)
+import polars_sexp
 import pytest
 
 
@@ -117,7 +119,7 @@ def test_encode_then_decode_round_trips_every_dtype_with_nulls_at_every_level():
         clocks=pl.Series([[time(1, 2, 3, 4)], None, []], dtype=pl.List(pl.Time)),
         costs=pl.Series([[Decimal("1.25"), None], [], None], dtype=pl.List(pl.Decimal(5, 2))),
     )
-    encoded = df.select(s=pl.struct(pl.all()).sexp.encode())
+    encoded = df.select(s=polars_sexp.encode(pl.struct(pl.all())))
     decoded = encoded.select(pl.col("s").sexp.decode(pl.Struct(df.schema))).unnest("s")
     assert decoded.equals(df)
 
@@ -191,7 +193,7 @@ def test_decode_spans_row_batches_and_strict_reports_a_late_row():
         bad.sexp.decode(pl.Int64, strict=True)
 
 
-def test_series_encode_handles_zero_width_arrays_at_any_depth():
+def test_zero_width_arrays_at_any_depth_reach_the_plugin_as_lists_since_ffi_drops_their_rows():
     empty = pl.Array(pl.Int8, 0)
     df = pl.DataFrame(
         {
@@ -204,3 +206,23 @@ def test_series_encode_handles_zero_width_arrays_at_any_depth():
     assert df["s"].sexp.encode().to_list() == ["((e ()) (n 1))", None]
     assert df["l"].sexp.encode().to_list() == ["(() ())", None]
     assert df["a"].sexp.encode().sexp.decode(empty).to_list() == [[], None]
+
+
+def test_bad_decode_arguments_fail_when_the_expression_is_built():
+    with pytest.raises(TypeError, match="Object"):
+        pl.col("s").sexp.decode(pl.Object)
+    with pytest.raises(ValueError, match="chrono format"):
+        pl.col("s").sexp.decode(pl.Date, format="%Q")
+    with pytest.raises(ValueError, match="at least one variant"):
+        pl.col("s").sexp.decode_tagged({})
+    with pytest.raises(ValueError, match="tag"):
+        pl.col("s").sexp.decode_tagged({"tag": pl.Int8})
+
+
+def test_readme_python_examples_run_in_order():
+    readme = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
+    examples = re.findall(r"```python\n(.*?)```", readme, flags=re.DOTALL)
+    assert examples
+    namespace: dict[str, object] = {}
+    for example in examples:
+        exec(example, namespace)

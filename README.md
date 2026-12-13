@@ -60,13 +60,3 @@ pl.col("s").sexp.decode_tagged({
 
 Syntax: `( … )` lists, bare symbols, `"double quoted"` strings with `\n \t \r \" \\` escapes, and `;` line comments.
 
-## Development
-
-Requires Rust (stable) and Python ≥ 3.10.
-
-```sh
-python -m venv .venv && source .venv/bin/activate
-pip install maturin polars pytest
-maturin develop --release
-pytest && cargo test
-```
