@@ -1,5 +1,7 @@
+import re
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+from pathlib import Path
 
 import polars as pl
 import polars_sexp
@@ -215,3 +217,12 @@ def test_bad_decode_arguments_fail_when_the_expression_is_built():
         pl.col("s").sexp.decode_tagged({})
     with pytest.raises(ValueError, match="tag"):
         pl.col("s").sexp.decode_tagged({"tag": pl.Int8})
+
+
+def test_readme_python_examples_run_in_order():
+    readme = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
+    examples = re.findall(r"```python\n(.*?)```", readme, flags=re.DOTALL)
+    assert examples
+    namespace: dict[str, object] = {}
+    for example in examples:
+        exec(example, namespace)
